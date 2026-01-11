@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/auth/codex"
 	geminiAuth "github.com/router-for-me/CLIProxyAPI/v6/internal/auth/gemini"
+	github_copilot "github.com/router-for-me/CLIProxyAPI/v6/internal/auth/github_copilot"
 	iflowauth "github.com/router-for-me/CLIProxyAPI/v6/internal/auth/iflow"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/auth/qwen"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/interfaces"
@@ -2268,6 +2269,121 @@ func checkCloudAPIIsEnabled(ctx context.Context, httpClient *http.Client, projec
 		return false, fmt.Errorf("project activation required: %s", errMessage)
 	}
 	return true, nil
+}
+
+// RequestGithubCopilotToken initiates GitHub Copilot OAuth Device Flow authentication.
+// Unlike other OAuth flows, Device Flow doesn't require a callback URL. Instead, it:
+// 1. Returns a device code and verification URL to the client
+// 2. Polls GitHub in the background waiting for user authorization
+// 3. Once authorized, exchanges for Copilot API token and saves credentials
+func (h *Handler) RequestGithubCopilotToken(c *gin.Context) {
+	ctx := context.Background()
+
+	fmt.Println("Initializing GitHub Copilot authentication...")
+
+	// Generate random state for OAuth session tracking
+	state, err := misc.GenerateRandomState()
+	if err != nil {
+		log.Errorf("Failed to generate state parameter: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate state parameter"})
+		return
+	}
+
+	// Initialize GitHub Copilot auth service
+	authSvc := github_copilot.NewGithubCopilotAuth(h.cfg)
+
+	// Step 1: Initiate device flow
+	deviceCode, err := authSvc.InitiateDeviceFlow(ctx)
+	if err != nil {
+		log.Errorf("Failed to initiate device flow: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to initiate device flow"})
+		return
+	}
+
+	// Register OAuth session for status tracking
+	RegisterOAuthSession(state, "github-copilot")
+
+	// Start background polling for token
+	go func() {
+		pollCtx, cancel := context.WithTimeout(context.Background(), time.Duration(deviceCode.ExpiresIn)*time.Second)
+		defer cancel()
+
+		// Poll for OAuth token
+		oauthToken, errPoll := authSvc.PollForToken(pollCtx, deviceCode)
+		if errPoll != nil {
+			log.Errorf("GitHub Copilot OAuth polling failed: %v", errPoll)
+			SetOAuthSessionError(state, "Authorization failed or timed out")
+			return
+		}
+
+		log.Info("GitHub Copilot OAuth authorization successful, getting Copilot token...")
+
+		// Get Copilot API token
+		copilotToken, errCopilot := authSvc.GetCopilotToken(ctx, oauthToken.AccessToken)
+		if errCopilot != nil {
+			log.Errorf("Failed to get Copilot API token: %v", errCopilot)
+			SetOAuthSessionError(state, "Failed to get Copilot API token")
+			return
+		}
+
+		// Get user info for labeling
+		email, login, _ := authSvc.GetUserInfo(ctx, oauthToken.AccessToken)
+
+		// Create auth bundle
+		bundle := &github_copilot.GithubCopilotAuthBundle{
+			OAuthToken:   oauthToken.AccessToken,
+			CopilotToken: copilotToken,
+			Email:        email,
+			GitHubLogin:  login,
+			LastRefresh:  time.Now().Format(time.RFC3339),
+		}
+
+		// Create token storage
+		tokenStorage := authSvc.CreateTokenStorage(bundle)
+
+		// Determine filename
+		label := login
+		if label == "" {
+			label = email
+		}
+		if label == "" {
+			label = "user"
+		}
+		fileName := fmt.Sprintf("github-copilot-%s.json", label)
+
+		// Save the auth file
+		record := &coreauth.Auth{
+			ID:       fileName,
+			Provider: "github-copilot",
+			FileName: fileName,
+			Storage:  tokenStorage,
+			Metadata: map[string]any{
+				"email":        email,
+				"github_login": login,
+				"type":         "github-copilot",
+			},
+		}
+
+		savedPath, errSave := h.saveTokenRecord(ctx, record)
+		if errSave != nil {
+			log.Errorf("Failed to save GitHub Copilot auth: %v", errSave)
+			SetOAuthSessionError(state, "Failed to save credentials")
+			return
+		}
+
+		CompleteOAuthSessionsByProvider("github-copilot")
+		fmt.Printf("GitHub Copilot authentication successful for %s; token saved to %s\n", label, savedPath)
+	}()
+
+	// Return device code info to client for display
+	c.JSON(200, gin.H{
+		"status":           "ok",
+		"state":            state,
+		"user_code":        deviceCode.UserCode,
+		"verification_uri": deviceCode.VerificationURI,
+		"expires_in":       deviceCode.ExpiresIn,
+		"interval":         deviceCode.Interval,
+	})
 }
 
 func (h *Handler) GetAuthStatus(c *gin.Context) {

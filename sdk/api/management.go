@@ -20,6 +20,7 @@ type ManagementTokenRequester interface {
 	RequestQwenToken(*gin.Context)
 	RequestIFlowToken(*gin.Context)
 	RequestIFlowCookieToken(*gin.Context)
+	RequestGithubCopilotToken(*gin.Context)
 	GetAuthStatus(c *gin.Context)
 	PostOAuthCallback(c *gin.Context)
 }
@@ -61,6 +62,10 @@ func (m *managementTokenRequester) RequestIFlowToken(c *gin.Context) {
 
 func (m *managementTokenRequester) RequestIFlowCookieToken(c *gin.Context) {
 	m.handler.RequestIFlowCookieToken(c)
+}
+
+func (m *managementTokenRequester) RequestGithubCopilotToken(c *gin.Context) {
+	m.handler.RequestGithubCopilotToken(c)
 }
 
 func (m *managementTokenRequester) GetAuthStatus(c *gin.Context) {

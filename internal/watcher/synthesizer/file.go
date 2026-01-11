@@ -65,6 +65,9 @@ func (s *FileSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth, e
 		label := provider
 		if email, _ := metadata["email"].(string); email != "" {
 			label = email
+		} else if githubLogin, _ := metadata["github_login"].(string); githubLogin != "" {
+			// For GitHub Copilot, use github_login if email is not available
+			label = githubLogin
 		}
 		// Use relative path under authDir as ID to stay consistent with the file-based token store
 		id := full
